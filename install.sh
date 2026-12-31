@@ -18,7 +18,7 @@ fetch() {
 say "Programs"
 bad=
 command -v docker >/dev/null || bad="$bad
-  Docker:  https://www.docker.com/products/docker-desktop/"
+  Docker:  https://orbstack.dev/ or https://www.docker.com/products/docker-desktop/"
 command -v adb >/dev/null || bad="$bad
   adb:     brew install android-platform-tools   (Linux: sudo apt install adb)"
 command -v blood >/dev/null || bad="$bad

@@ -15,7 +15,7 @@ Menjalankan dan mengendalikan banyak ponsel Android ringan dari satu halaman bro
 | Komputer | Mac Apple Silicon. Linux ARM64 mungkin bisa, belum diuji |
 | Ruang disk | sekitar 8 GB |
 | RAM | sekitar 11 MB per Droid yang diam; halaman web 300–700 MB per ponsel selama terbuka |
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | harus sedang berjalan |
+| Docker: [OrbStack](https://orbstack.dev/) atau [Docker Desktop](https://www.docker.com/products/docker-desktop/) | harus sedang berjalan. Diuji dengan OrbStack |
 | adb | `brew install android-platform-tools` |
 | [Blood](https://github.com/anomalyco/blood) 0.0.28 | `curl -fsSL https://blood-lang.org/install.sh \| sh` |
 | [Claude Code](https://claude.com/claude-code) | hanya untuk agent, sudah login |
@@ -31,7 +31,7 @@ cd farmdroid
 
 Halamannya terbuka di <http://127.0.0.1:8765>. Klik **Add Droid** untuk membuat ponsel pertama.
 
-`install.sh` mengunduh system image Android 11 dari rilis Tinydroid 0.11.5 dan FOSS Browser dari F-Droid (keduanya diperiksa checksum-nya), membangun Tinydroid di dalam Docker, membuat image `farmdroid-phone:1`, lalu membangun monitornya. Aman dijalankan ulang: yang sudah ada dilewati. `./install.sh --x86` juga membangun Droid x86, yang tidak bisa menampilkan halaman web.
+`install.sh` mengunduh system image Android 11 dari rilis Tinydroid 0.11.5 dan FOSS Browser dari F-Droid (keduanya diperiksa checksum-nya), membangun Tinydroid di dalam Docker, membuat image `farmdroid-phone:1`, lalu membangun monitornya. Aman dijalankan ulang: yang sudah ada dilewati. `./install.sh --x86` juga membangun Droid x86, yang tidak bisa menampilkan halaman web (opsi ini belum teruji sampai selesai).
 
 | Perintah | |
 |---|---|
