@@ -47,7 +47,8 @@ build() {
     if [ "$T" != "$(rustc -vV | sed -n "s/^host: //p")" ]; then
       case $T in x86_64*) p="gcc-x86-64-linux-gnu libc6-dev-amd64-cross"; c=x86_64-linux-gnu-gcc;; *) p="gcc-aarch64-linux-gnu libc6-dev-arm64-cross"; c=aarch64-linux-gnu-gcc;; esac
       apt-get update -qq; apt-get install -y -qq $p >/dev/null; rustup target add $T
-      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$c CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$c CC_$(echo $T | tr - _)=$c
+      # only for the target: what runs while building is linked for this computer
+      t=$(echo $T | tr - _); export CC_$t=$c CARGO_TARGET_$(echo $t | tr a-z A-Z)_LINKER=$c
     fi
     CARGO_HOME=/cache/home cargo build --profile quick -p tinydroid --target $T --target-dir /cache/target
     cp /cache/target/$T/quick/tinydroid /out/$F.new; mv /out/$F.new /out/$F'
