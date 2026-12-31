@@ -1,0 +1,24 @@
+# made by install.sh, or too big or not ours to publish
+/src/image/
+/src/target/
+/src/.docker-data/
+/tinydroid-linux-x86_64/
+/adb_monitor/bin/
+/adb_monitor/adb_monitor
+/adb_monitor/.blood/
+/adb_monitor/apps/*.apk
+/.build/
+/.tinydroid-upstream.git/
+# never: accounts of a VPN, keys, what phones have stored
+*.ovpn
+openvpn-user
+openvpn-password
+.env
+*.pem
+*.log
+.DS_Store
+.claude/
+!/src/host/win/check-ca.pem
+# old, not used by Farmdroid
+/adb-monitor.html
+/tinydroid.sh

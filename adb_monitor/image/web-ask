@@ -1,0 +1,10 @@
+#!/usr/bin/perl
+# web-ask METHOD PARAMS: asks the web page that is in front, and prints the answer of Chromium
+use strict; use Socket;
+my ($method, $params) = @ARGV; $params =~ tr/\r\n/  /;
+socket(my $s, PF_UNIX, SOCK_STREAM, 0);
+unless (connect($s, sockaddr_un('/run/web.sock'))) { print "no page\n"; exit 0 }
+$SIG{ALRM} = sub { print "no answer\n"; exit 0 }; alarm 10;
+syswrite $s, "$method $params\n";
+my $a = ''; 1 while sysread $s, $a, 65536, length $a;
+print $a || "no page\n";

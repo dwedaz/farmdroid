@@ -1,0 +1,19 @@
+#!/bin/sh
+# ask ROLE MODEL QUESTION: one question to Claude Code. It gets no tools, no files, no settings and no memory of others: it can only answer.
+here=$(cd "$(dirname "$0")" && pwd); role=$1; model=$2; question=$3
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+command -v claude >/dev/null || { echo "Claude Code is not installed on this Mac"; exit 1; }
+unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
+empty=$(mktemp -d) && cd "$empty" || exit 1
+trap 'rmdir "$empty" 2>/dev/null' EXIT
+# now and then a question gets no answer: it is asked once more
+[ "$role" = pilot ] && limit=35 || limit=70
+for try in 1 2; do
+  perl -e 'alarm shift; exec @ARGV or exit 127' $limit claude -p --safe-mode --restricted --strict-mcp-config --disable-slash-commands --no-session-persistence --tools "" --model "$model" --effort low \
+    --system-prompt "$(cat "$here/$role.txt")" --json-schema "$(cat "$here/$role.json")" --output-format json "$question" </dev/null 2>/dev/null >answer
+  code=$?
+  [ $code = 142 ] || break
+done
+cat answer; rm -f answer
+[ $code = 142 ] && echo "Claude Code did not answer in time"
+exit $code

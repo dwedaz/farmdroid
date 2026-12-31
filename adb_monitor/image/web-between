@@ -1,0 +1,54 @@
+#!/usr/bin/perl
+# Between Tinydroid and Chromium: passes on what they say to each other through pipes 3 and 4, and lets the monitor ask
+# the page that is in front a question (web-ask). There is no port for it: only root in this container gets to the socket.
+use strict; use Socket; use POSIX ();
+$SIG{PIPE} = 'IGNORE';
+my $PATH = '/run/web.sock';
+open(my $from, '<&=', 3) or die; open(my $to, '>&=', 4) or die;
+pipe(my $cr, my $cw) or die; pipe(my $br, my $bw) or die;
+my $pid = fork() // die;
+if (!$pid) {
+  POSIX::dup2(fileno $cr, 3); POSIX::dup2(fileno $bw, 4);
+  exec { $ARGV[0] } @ARGV; POSIX::_exit(127);
+}
+close $cr; close $bw;
+sub put { my ($h, $d) = @_; my $o = 0; while ($o < length $d) { my $n = syswrite $h, $d, length($d) - $o, $o; return 0 unless defined $n; $o += $n } 1 }
+my $old = umask 077; unlink $PATH;
+socket(my $door, PF_UNIX, SOCK_STREAM, 0); bind($door, sockaddr_un($PATH)) && listen($door, 8); umask $old;
+my ($in, $back, $front, $id) = ('', '', '', 900000000);
+my (%ask, %said, %wait);   # by fileno: the client, what it has said; by id: who waits
+sub bye { my $f = shift; my $c = delete $ask{$f}; delete $said{$f}; delete $wait{$_} for grep { $wait{$_} == $f } keys %wait; close $c if $c }
+while (1) {
+  my $r = ''; vec($r, fileno($_), 1) = 1 for grep { $_ } $from, $br, $door, values %ask;
+  next if select($r, undef, undef, undef) < 0;
+  if ($from && vec($r, 3, 1)) {
+    if (sysread $from, $in, 65536, length $in) {
+      # whole messages only: ours go between them
+      while ((my $i = index $in, "\0") >= 0) {
+        my $m = substr $in, 0, $i + 1, '';
+        # the page that is shown is the one whose pictures Tinydroid wants
+        if ($m =~ /"method":"Page\.(start|stop)Screencast".*"sessionId":"([^"]+)"\}\0$/s) { if ($1 eq 'start') { $front = $2 } elsif ($front eq $2) { $front = '' } }
+        put($cw, $m);
+      }
+    } else { close $from; undef $from; close $cw }
+  }
+  if (vec($r, fileno($br), 1)) {
+    my $n = length $back;
+    last unless sysread $br, $back, 262144, $n;
+    while ((my $i = index $back, "\0", $n) >= 0) {
+      my $m = substr $back, 0, $i + 1, ''; $n = 0;
+      if ($m =~ /^\{"id":(9\d{8})\b/) { my $f = delete $wait{$1}; if (defined $f && $ask{$f}) { chop $m; put($ask{$f}, "$m\n"); bye($f) } }
+      else { put($to, $m) }
+    }
+  }
+  if (vec($r, fileno($door), 1) && accept(my $c, $door)) { $ask{fileno $c} = $c; $said{fileno $c} = '' }
+  for my $f (keys %ask) {
+    next unless vec($r, $f, 1);
+    unless (sysread $ask{$f}, $said{$f}, 65536, length $said{$f}) { bye($f); next }
+    next unless $said{$f} =~ /^(\S+) (.*)\n/s;
+    if (!$front || !$from) { put($ask{$f}, "no page\n"); bye($f); next }
+    $id++; $wait{$id} = $f; $said{$f} = '';
+    put($cw, qq({"id":$id,"method":"$1","params":$2,"sessionId":"$front"}\0));
+  }
+}
+close $to; waitpid $pid, 0;

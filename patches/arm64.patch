@@ -1,0 +1,113 @@
+diff --git a/core/src/a64/cpu.rs b/core/src/a64/cpu.rs
+--- a/core/src/a64/cpu.rs
++++ b/core/src/a64/cpu.rs
+@@ -77,7 +77,7 @@
+ const LOW: u64 = 0x1000;
+ /// End of the address space. In a web page that is the end of memory.
+ #[cfg(not(target_arch = "wasm32"))]
+-#[inline(always)] fn top() -> u64 { 1 << 47 }
++#[inline(always)] fn top() -> u64 { if cfg!(target_arch = "aarch64") { 1 << 48 } else { 1 << 47 } }
+ #[cfg(target_arch = "wasm32")]
+ #[inline(always)] fn top() -> u64 { (core::arch::wasm32::memory_size(0) as u64 * 65536) - 16 }
+ impl Cpu {
+@@ -289,7 +289,7 @@
+ /// count the work of threads are for the long way.
+ fn clock(c: &mut Cpu) -> bool {
+     let (k, p) = (c.x[0], c.x[1]);
+-    if p < 4096 || p & 7 != 0 || p >> 47 != 0 { return false; }
++    if p < 4096 || p & 7 != 0 || p >> if cfg!(target_arch = "aarch64") { 48 } else { 47 } != 0 { return false; }
+     let ns = match (k, unsafe { (CLOCK, WALL) }) { (1 | 4 | 6 | 7, (Some(f), _)) => f(), (0 | 5, (_, Some(f))) => f(), _ => return false };
+     c.st(p, [ns / 1_000_000_000, ns % 1_000_000_000]);
+     if c.stop.is_none() { c.x[0] = 0; }
+diff --git a/core/src/a64/hle.rs b/core/src/a64/hle.rs
+--- a/core/src/a64/hle.rs
++++ b/core/src/a64/hle.rs
+@@ -477,7 +477,7 @@
+ #[cfg(target_arch = "wasm32")]
+ fn find(p: u64, v: u8, n: u64) -> u64 { (0..n).find(|i| unsafe { *((p + i) as usize as *const u8) } == v).map_or(0, |i| p + i) }
+ /// Addresses from which a program has something to read, or which it may write to: the rest gets an answer the long way.
+-fn ok(p: u64) -> bool { p >= 4096 && p >> 47 == 0 }
++fn ok(p: u64) -> bool { p >= 4096 && p >> if cfg!(target_arch = "aarch64") { 48 } else { 47 } == 0 }
+ /// What takes long uses up more of the slice.
+ fn time(c: &mut Cpu, n: u64) { c.left = c.left.saturating_sub((n.min(1 << 22) >> 2) as i32); }
+ fn copy(c: &mut Cpu) -> Option<u64> { let (d, s, n) = (c.x[0], c.x[1], c.x[2]); if n == 0 { return Some(d); } if !ok(d) || !ok(s) || n >= 256 && (ghost::inside(d as usize) || ghost::inside(s as usize)) { return None; } time(c, n); unsafe { std::ptr::copy(s as usize as *const u8, d as usize as *mut u8, n as usize); } Some(d) }
+diff --git a/core/src/a64/proc.rs b/core/src/a64/proc.rs
+--- a/core/src/a64/proc.rs
++++ b/core/src/a64/proc.rs
+@@ -634,7 +634,7 @@
+ fn reach(nr: u64, a: &[u64; 6]) -> bool {
+     if !matches!(nr, 63 | 64 | 67 | 68 | 206 | 207) || a[2] == 0 { return true; }
+     let (p, e) = (a[1], a[1].wrapping_add(a[2].min(1 << 30) - 1));
+-    if p < 4096 || e < p || e >> 47 != 0 { return false; }
++    if p < 4096 || e < p || e >> if cfg!(target_arch = "aarch64") { 48 } else { 47 } != 0 { return false; }
+     // what comes from a pipe is put there by ourselves: memory that may only be read shows itself before that
+     #[cfg(target_arch = "x86_64")]
+     let into = matches!(nr, 63 | 67 | 207);
+diff --git a/core/src/a64/trap.rs b/core/src/a64/trap.rs
+--- a/core/src/a64/trap.rs
++++ b/core/src/a64/trap.rs
+@@ -192,6 +192,6 @@
+ 
+ /// Can these four bytes be read?
+ pub fn word(p: u64) -> Option<u32> {
+-    if p & 3 != 0 || p.wrapping_sub(0x1000) >= (1 << 47) - 0x1000 { return None; }
++    if p & 3 != 0 || p.wrapping_sub(0x1000) >= (if cfg!(target_arch = "aarch64") { 1u64 << 48 } else { 1 << 47 }) - 0x1000 { return None; }
+     catch(|| unsafe { (p as usize as *const u32).read_volatile() })
+ }
+diff --git a/host/src/unix/code.rs b/host/src/unix/code.rs
+--- a/host/src/unix/code.rs
++++ b/host/src/unix/code.rs
+@@ -1,6 +1,8 @@
+ //! Memory for translated code on Linux (jit in the core), and what faults have to do with it.
+ //! It needs nothing but the C library, so that tests and examples of the core can use this file, too.
++#[cfg(target_arch = "x86_64")]
+ use tinydroid_core::a64::{jit, trap};
++#[cfg(target_arch = "x86_64")]
+ use tinydroid_core::gl::jit::{provide as shaders, ROOM};
+ use std::ffi::{c_char, c_int, c_void};
+ extern "C" {
+@@ -27,6 +29,7 @@
+ }
+ /// Reserve address space for `len` bytes of code, near `near` if there is room, and some more for shaders. Says why if the system
+ /// does not want that.
++#[cfg(target_arch = "x86_64")]
+ pub fn provide(len: usize, less: bool, near: usize) -> Result<(), &'static str> {
+     unsafe {
+         let all = len + ROOM;
+@@ -61,7 +64,10 @@
+ }
+ /// Where the registers are in a ucontext, in the order of their numbers
+ const GP: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
++#[cfg(not(target_arch = "x86_64"))]
++pub unsafe fn resume(_: *mut c_void, _: usize) -> bool { false }
+ /// A fault that is nobody's. True if execution goes on where somebody waits for it.
++#[cfg(target_arch = "x86_64")]
+ pub unsafe fn resume(ctx: *mut c_void, a: usize) -> bool {
+     let g = (ctx as usize + 40) as *mut u64;
+     let fp = *g.add(23) as *const u8;
+@@ -82,6 +88,7 @@
+     unsafe { if all { fallocate(DFD, 3, a as i64, (e - a) as i64); } madvise((DRW + a) as *mut c_void, e - a, 4); }
+ }
+ /// `more`: so much address space stays free behind the code that can run, for files (`shelf`)
++#[cfg(target_arch = "x86_64")]
+ pub fn java(len: usize, more: usize) -> Result<tinydroid_core::dj::Space, &'static str> {
+     unsafe {
+         let mut fd = memfd_create(c"java".as_ptr(), 0x11);
+diff --git a/host/src/unix/mod.rs b/host/src/unix/mod.rs
+--- a/host/src/unix/mod.rs
++++ b/host/src/unix/mod.rs
+@@ -1,5 +1,4 @@
+ //! What the host needs from Linux.
+-#[cfg(target_arch = "x86_64")]
+ pub mod browser;
+ pub mod code;
+ pub mod fs;
+@@ -49,7 +48,7 @@
+ /// What the system says about the memory, for the log: nothing that is not known here
+ pub fn parts() -> String { String::new() }
+ /// KiB in memory, and what of it is pages of files
+-pub fn resident() -> (u64, u64) { let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default(); let mut w = s.split(' ').skip(1).map(|v| v.parse::<u64>().unwrap_or(0) * 4); let (r, f) = (w.next().unwrap_or(0), w.next().unwrap_or(0)); (r, f.saturating_sub((tinydroid_core::a64::jit::held() + tinydroid_core::dj::held()) as u64 >> 10)) }
++pub fn resident() -> (u64, u64) { let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default(); let mut w = s.split(' ').skip(1).map(|v| v.parse::<u64>().unwrap_or(0) * 4); let (r, f) = (w.next().unwrap_or(0), w.next().unwrap_or(0)); { #[cfg(target_arch = "x86_64")] let f = f.saturating_sub((tinydroid_core::a64::jit::held() + tinydroid_core::dj::held()) as u64 >> 10); (r, f) } }
+ /// What the process has for itself, and pages of files; in KiB
+ pub fn shown() -> (u64, u64) { let (r, f) = resident(); (r.saturating_sub(f), f) }
+ /// What this computer is, for the statistics: its system, bytes of memory, how many threads its processors have, and whether they are ARM. A program for x86-64 that is translated there sees

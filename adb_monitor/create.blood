@@ -1,0 +1,213 @@
+namespace adb_monitor
+
+/// What the page asks for. Text that is empty and numbers that are 0 stand for what Tinydroid does by itself.
+@derive(std.Json)
+pub struct NewPhone {
+    /// "arm64" or "x86"
+    kind: str
+    width: u64
+    height: u64
+    dpi: u64
+    /// "20", "30", "60" or "dynamic"
+    fps: str
+    /// Such as id-ID
+    locale: str
+    /// Country of the SIM card, such as id
+    sim: str
+    proxy: str
+    /// Country of a VPN connection that it shares with other phones, or nothing
+    share: str
+    /// MB above which memory is packed
+    budget: u64
+    net: bool
+    landscape: bool
+    /// Data goes to the disk at once
+    safe: bool
+    /// Starts by itself together with Docker
+    auto: bool
+}
+
+const LETTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+fn between(n: u64, low: u64, high: u64) -> bool { n >= low && n <= high }
+
+/// What is wrong with it, or nothing
+pub fn wrong(p: NewPhone) -> str {
+    if p.kind != "arm64" && p.kind != "x86" { return "The type is arm64 or x86" }
+    if !between(p.width, 240, 2560) || !between(p.height, 240, 2560) { return "Width and height are between 240 and 2560" }
+    if !between(p.dpi, 80, 640) { return "The density is between 80 and 640" }
+    if p.fps != "20" && p.fps != "30" && p.fps != "60" && p.fps != "dynamic" { return "Unknown frame rate" }
+    if !p.locale.is_empty() && !(p.locale.len() == 5 && only(p.locale, "$LETTERS-") && p.locale.split("-").len() == 2) { return "Write the language as id-ID" }
+    if !p.sim.is_empty() && !(p.sim.len() == 2 && only(p.sim, LETTERS)) { return "Write the country of the SIM card with two letters, such as id" }
+    if !p.proxy.is_empty() && !(p.proxy.starts_with("http://") && p.proxy.len() > 7 && only(p.proxy, "${LETTERS}0123456789.-_~:/@%[]")) { return "The proxy is an address such as http://10.0.0.5:3128" }
+    if !p.share.is_empty() && !valid_country(p.share) { return "Unknown country" }
+    if p.budget != 0 && !between(p.budget, 20, 8192) { return "The memory goal is between 20 and 8192 MB" }
+    ""
+}
+
+/// The arguments of `docker create`. `root` is the folder that has the monitor and the source of Tinydroid, `gateway` the VPN that it shares, or nothing.
+pub fn creation(p: NewPhone, name: str, port: u64, root: str, gateway: str, net: str, image: str) -> Vec<str> {
+    let arm = p.kind == "arm64"
+    let program = program_of(p.kind, root)
+    let viewer = viewer_port("127.0.0.1:$port")
+    let a: Vec<str> = ["create", "--name", name.clone(), "--platform", if arm { "linux/arm64" } else { "linux/amd64" },
+        "--label", "adb-monitor.tinydroid=1", "--label", "adb-monitor.kind=${p.kind}",
+        "--mount", "type=bind,source=$root/src/image,target=/image,readonly", "--mount", "type=bind,source=$program,target=/tinydroid,readonly", "-v", "/data"]
+    let more: Vec<str> = if gateway.is_empty() { ["--network", net.clone(), "-p", "127.0.0.1:$port:5555", "-p", "127.0.0.1:$viewer:8080"] } else { ["--network", net.clone(), "--label", "adb-monitor.vpn=$gateway"] }
+    for i in 0..more.len() { a.push(more[i].clone()) }
+    if p.auto { a.push("--restart"); a.push("unless-stopped") }
+    let rest: Vec<str> = [image.clone(), "/tinydroid", "--sys", "/image", "--data", "/data", "--allow-multiple",
+        "--serve", if gateway.is_empty() { "8080" } else { "$viewer" }, "--adb", if gateway.is_empty() { "5555" } else { "$port" },
+        // neither translator works on a computer with ARM: there is none for it, and Rosetta stops at what the one for x86 makes
+        "--no-jit", "--size", "${p.width}x${p.height}", "--dpi", "${p.dpi}", "--fps", p.fps.clone()]
+    for i in 0..rest.len() { a.push(rest[i].clone()) }
+    if p.net { a.push("--net") }
+    if p.landscape { a.push("--landscape") }
+    if p.safe { a.push("--safe-writes") }
+    if !p.locale.is_empty() { a.push("--locale"); a.push(p.locale.clone()) }
+    if !p.sim.is_empty() { a.push("--sim"); a.push(p.sim.clone()) }
+    if !p.proxy.is_empty() { a.push("--proxy"); a.push(p.proxy.clone()) }
+    if p.budget != 0 { a.push("--budget"); a.push("${p.budget}") }
+    a
+}
+
+fn program_of(kind: str, root: str) -> str {
+    if kind == "arm64" { "$root/adb_monitor/bin/tinydroid-arm64" } else { "$root/src/target/quick/tinydroid" }
+}
+
+/// Makes a phone with the first number that is free, and starts it.
+fn handle_create(req: http.Request, root: str, home: str, changes: std.sync.Mutex<Vec<Change>>) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let phone: NewPhone = try { req.json<NewPhone>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    let why = wrong(phone)
+    if !why.is_empty() { return error_reply(400u16, why) }
+    let program = program_of(phone.kind, root)
+    if !exec("test", ["-f", program.clone()], 5).ok { return error_reply(409u16, "$program is missing. Build Tinydroid for ${phone.kind} first.") }
+    // several can be made at a time, but only one after the other chooses its number and, if it has to, makes the gateway
+    while !begin(CHOOSING, "", "", changes) { std.sys.Clock.sleep(std.time.millis(30)) }
+    let made = choose(phone, root, home)
+    finish(CHOOSING, changes)
+    let name = match made {
+        .Ok(n) => n,
+        .Err(why) => return error_reply(502u16, why),
+    }
+    if !phone.share.is_empty() {
+        let gateway = gateway_of(name)
+        if !reaches(gateway) {
+            exec("docker", ["rm", "-v", name.clone()], 30)
+            if !needed(gateway, false) { exec("docker", ["rm", "-f", "-v", gateway], 30) }
+            return error_reply(502u16, "No connection to this country")
+        }
+    }
+    let ran = exec("docker", ["start", name.clone()], 60)
+    if ran.ok { return http.Response.json(200u16, Instance { name: name.clone(), state: "running", serial: serial_for(name), kind: phone.kind.clone() }) }
+    // it never ran, so there is nothing in it
+    exec("docker", ["rm", "-v", name.clone()], 30)
+    error_reply(502u16, ran.text)
+}
+
+/// No phone has this name, so it does not get in the way of one
+const CHOOSING: str = "a number for a new phone"
+
+/// The image that has a browser for the web pages in apps (see image/Dockerfile). Without it a phone works, too, but shows no pages.
+fn image_for(kind: str) -> str needs { std.sys.Process } {
+    let own = "farmdroid-phone:1"
+    if kind == "arm64" && exec("docker", ["image", "inspect", "--format", "{{.Id}}", own.clone()], 10).ok { own } else { "ubuntu:24.04" }
+}
+
+/// Docker's own network has room for about 250 containers. Phones with higher numbers get networks for 500 each.
+fn network(n: u64) -> str needs { std.sys.Process } {
+    if n <= 200 { return "bridge" }
+    let k = n / 500
+    let name = "td-net-$k"
+    if !exec("docker", ["network", "inspect", name.clone()], 10).ok { exec("docker", ["network", "create", "--subnet", "10.213.${k * 4}.0/22", name.clone()], 20) }
+    name
+}
+
+/// Makes the container of a phone with the first number that is free, and says its name.
+fn choose(phone: NewPhone, root: str, home: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let there = exec("docker", ["ps", "-a", "--format", "{{.Names}}"], 10)
+    if !there.ok { return .Err("Docker does not answer: ${there.text}") }
+    let names = there.text.lines()
+    let gateway = ""
+    let from = 1
+    if !phone.share.is_empty() {
+        if !(try { std.sys.Fs.exists("${profiles(home)}/${phone.share}-test.ovpn")? } catch { _ => false }) { return .Err("There is no profile for this country") }
+        match place(phone.share, names, home) {
+            .Ok(at) => { gateway = at.gateway; from = at.number },
+            .Err(why) => return .Err(why),
+        }
+    }
+    let image = image_for(phone.kind)
+    let busy = if gateway.is_empty() { listening() } else { Vec.new() }
+    for n in from..(if gateway.is_empty() { LAST + 1 } else { from + 1 }) {
+        let name = "tinydroid-$n"
+        // the ports of these belong to a shared gateway, also while it is off
+        if has(names, "td-share-${n - (n - 1) % SHARE}") { continue }
+        if has(names, name) || has(busy, "${VIEWERS + n}") || has(busy, serial_for(name).replace("127.0.0.1:", "")) { continue }
+        let port: u64 = try { std.num.parse_u64(serial_for(name).replace("127.0.0.1:", ""))? } catch { _ => 0 }
+        let net = if gateway.is_empty() { network(n) } else { "container:$gateway" }
+        let made = exec("docker", creation(phone, name, port, root, gateway, net, image), 180)
+        if made.ok { return .Ok(name) }
+        if !made.text.contains("already in use") { return .Err(made.text) }
+    }
+    .Err("No number is free")
+}
+
+@derive(std.Json)
+struct DefaultApp { name: str }
+
+fn apps_dir(www_root: str) -> str { "${std.path.parent(www_root) ?? ""}/apps" }
+
+/// The APKs in the folder `apps` next to the monitor, without .apk: a new phone gets them unless somebody says no.
+fn default_apps(www_root: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = Vec.new<str>()
+    let files = try { std.sys.Fs.list(apps_dir(www_root))? } catch { _ => Vec.new() }
+    for i in 0..files.len() {
+        if files[i].name.ends_with(".apk") && !files[i].name.starts_with(".") { names.push(files[i].name.replace(".apk", "")) }
+    }
+    names
+}
+
+fn handle_default_app(req: http.Request, id: str, www_root: str) -> http.Response needs { std.sys.Process, std.sys.Fs } {
+    let app: DefaultApp = try { req.json<DefaultApp>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    let names = default_apps(www_root)
+    for i in 0..names.len() {
+        if names[i] == app.name { return reply(adb(id, ["install", "-r", "${apps_dir(www_root)}/${app.name}.apk"], 180)) }
+    }
+    error_reply(404u16, "There is no such app in the folder apps")
+}
+
+fn sample() -> NewPhone {
+    NewPhone { kind: "arm64", width: 480, height: 854, dpi: 213, fps: "60", locale: "", sim: "", proxy: "", share: "", budget: 0, net: true, landscape: false, safe: false, auto: false }
+}
+
+test "a new phone is checked" {
+    assert wrong(sample()) == ""
+    assert wrong(NewPhone { locale: "id-ID", sim: "id", proxy: "http://me:pw@10.0.0.5:3128", ..sample() }) == ""
+    assert wrong(NewPhone { kind: "mips", ..sample() }) != ""
+    assert wrong(NewPhone { share: "../", ..sample() }) != ""
+    assert wrong(NewPhone { width: 10, ..sample() }) != ""
+    assert wrong(NewPhone { fps: "--tv", ..sample() }) != ""
+    assert wrong(NewPhone { locale: "--sim", ..sample() }) != ""
+    assert wrong(NewPhone { sim: "-x", ..sample() }) != ""
+    assert wrong(NewPhone { proxy: "socks5://x", ..sample() }) != ""
+}
+
+fn line(p: NewPhone) -> str {
+    let a = creation(p, "tinydroid-2", 15557, "/r", if p.share.is_empty() { "" } else { "td-share-1" }, if p.share.is_empty() { "bridge" } else { "container:td-share-1" }, "ubuntu:24.04")
+    let all = ""
+    for i in 0..a.len() { all = "$all ${a[i]}" }
+    all
+}
+
+test "docker gets the right type and ports" {
+    let a = line(sample())
+    assert a.contains("--platform linux/arm64")
+    assert a.contains("127.0.0.1:15557:5555")
+    assert a.contains("127.0.0.1:23002:8080")
+    assert a.contains("source=/r/adb_monitor/bin/tinydroid-arm64,")
+    assert !a.contains("--proxy")
+    let s = line(NewPhone { share: "au", ..sample() })
+    assert s.contains("--network container:td-share-1") && s.contains("--serve 23002 --adb 15557") && !s.contains("-p 127")
+    assert line(NewPhone { kind: "x86", ..sample() }).contains("source=/r/src/target/quick/tinydroid,")
+}

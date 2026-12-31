@@ -1,0 +1,13 @@
+#!/bin/sh
+# Starts Chromium for the web pages of a phone. Docker does not let it make a sandbox of its own, so it runs as a
+# user of its own, who cannot read what the apps of the phone have in /data. Its folder is therefore beside them.
+for a; do case "$a" in --user-data-dir=*) d="${a#*=}";; esac; done
+[ -n "$d" ] || exit 1
+own="/data/web/$(printf %s "$d" | tr / _)"
+# the app is new, or its data was cleared: then its pages forget everything, too
+if [ ! -e "$d/.moved" ]; then rm -rf "$own"; mkdir -p "$own"; cp -R "$d/." "$own/"; : > "$d/.moved"; fi
+for x in /data/* /data/.[!.]*; do [ "$x" = /data/web ] || [ ! -e "$x" ] || chmod o-rwx "$x"; done
+chown -R web:web "$own"
+export HOME=/tmp
+exec perl /usr/local/bin/web-between /usr/bin/setpriv --reuid=web --regid=web --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all \
+  /usr/lib/chromium/chromium --no-sandbox --disable-dev-shm-usage "$@" "--user-data-dir=$own"

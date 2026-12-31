@@ -1,0 +1,92 @@
+namespace adb_monitor
+
+/// A browser that watches a phone: its socket, what it has sent already, and the port of the phone's viewer.
+linear struct Watcher { browser: std.os.Fd, early: std.bytes.Bytes, port: u64 }
+
+/// The viewer of a Tinydroid only answers pages of its own. So the browser speaks to the monitor, and the monitor to the viewer.
+pub fn valid_viewer(port: str) -> bool {
+    if !only(port, "0123456789") { return false }
+    let n: u64 = try { std.num.parse_u64(port)? } catch { _ => return false }
+    n >= VIEWERS && n <= VIEWERS + LAST
+}
+
+/// 101 for a page of the monitor that asks for a websocket, or why not
+fn upgrade(req: http.Request) -> http.Outcome {
+    if !trusted(req.header("host") ?? "", req.header("origin") ?? "") || (req.header("origin") ?? "").is_empty() { return .Reply(error_reply(403u16, "Forbidden")) }
+    let port = req.param(0) ?? ""
+    let accept = http.websocket_accept_key(req.header("sec-websocket-key") ?? "")
+    if !valid_viewer(port) || accept.is_empty() { return .Reply(error_reply(400u16, "Not a viewer")) }
+    let n: u64 = try { std.num.parse_u64(port)? } catch { _ => 0 }
+    let head = try {
+        http.ResponseHead.new(101u16).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", accept)?
+    } catch { _ => return .Reply(error_reply(400u16, "Not a viewer")) }
+    .Upgrade { head, flight: http.FlightId.new(n) }
+}
+
+/// Everything that arrives on one side goes to the other one, until one of them ends.
+fn relay(browser: std.os.Fd, early: std.bytes.Bytes, viewer: std.os.Fd, port: u64) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let hello = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGlueWRyb2lkLW1vbml0b3I=\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    std.sys.Net.send(viewer, std.bytes.of_str(hello).view_of())?
+    // its answer ends at an empty line; what follows is for the browser
+    let head = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(head.view_of()).ends_with("\r\n\r\n") {
+        if head.len() > 4096 || std.sys.Net.recv_upto(viewer, mut head, 1)? == 0 { return }
+    }
+    if !std.text.from_utf8_lossy(head.view_of()).starts_with("HTTP/1.1 101") { return }
+    if early.len() > 0 { std.sys.Net.send(viewer, early.view_of())? }
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poll, browser.borrow(), std.sys.Token { raw: 1 }, read)?
+    std.sys.Poll.register_fd(mut poll, viewer.borrow(), std.sys.Token { raw: 2 }, read)?
+    let events = Vec.new<std.sys.PollEvent>()
+    let data = std.bytes.Bytes.new()
+    loop {
+        events.clear()
+        std.sys.Poll.wait(mut poll, mut events, .None)?
+        for i in 0..events.len() {
+            data.clear()
+            if events[i].token.raw == 1 {
+                if std.sys.Net.recv_upto(browser, mut data, 65_536)? == 0 { return }
+                std.sys.Net.send(viewer, data.view_of())?
+            } else {
+                if std.sys.Net.recv_upto(viewer, mut data, 262_144)? == 0 { return }
+                std.sys.Net.send(browser, data.view_of())?
+            }
+        }
+    }
+}
+
+fn watch(move w: Watcher) needs { std.sys.Net, std.sys.Poll } {
+    let Watcher { browser, early, port } = move w
+    try {
+        std.sys.Net.set_nonblocking(browser, false)?
+        let viewer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+        relay(browser, early, viewer, port) ?? ()
+        std.sys.Net.close_quiet(move viewer)
+    } catch { _ => () }
+    std.sys.Net.close_quiet(move browser)
+}
+
+/// So many screens one group of workers can watch at a time, and 64 is the most that Blood allows. main starts four groups;
+/// whoever comes when all are taken waits until one is free.
+const SCREENS: u64 = 60
+
+/// Returns when the channel is closed.
+fn watch_all(watchers: std.sync.Channel<Watcher>) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(SCREENS, SCREENS, |_n| {
+        loop {
+            let w = try { watchers.recv()? } catch { _ => break }
+            watch(move w)
+        }
+    })
+}
+
+test "only viewers are relayed" {
+    assert valid_viewer("23014")
+    assert !valid_viewer("22")
+    assert !valid_viewer("8094")
+    assert !valid_viewer("15556")
+    assert !valid_viewer("23014/x")
+    assert !valid_viewer("")
+}

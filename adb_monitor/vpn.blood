@@ -1,0 +1,516 @@
+namespace adb_monitor
+
+/// A phone with a VPN has no network of its own: it lives in that of a gateway (gluetun), which lets nothing out except through
+/// the VPN. The gateway has the ports of the phone, too. Another country is a new profile for the same gateway, and the phone
+/// goes on; only with the first country and without any the phone has to be made anew, with the same data.
+const GLUETUN: str = "qmcgaw/gluetun:v3.40.0"
+const TRACE: str = "https://www.cloudflare.com/cdn-cgi/trace"
+
+/// A change that is going on
+pub struct Change {
+    name: str
+    country: str
+    step: str
+}
+
+@derive(std.Json)
+struct VpnPhone {
+    on: bool
+    name: str
+    serial: str
+    /// Two letters, empty without a VPN
+    country: str
+    ip: str
+    up: bool
+    /// Can it change the country without a restart?
+    stays: bool
+    /// How many phones have the same connection, or 0 if it has its own
+    share: u64
+    /// The country that it changes to ("none" for without), and what happens just now; empty if nothing does
+    to: str
+    step: str
+}
+
+@derive(std.Json)
+struct VpnList { countries: Vec<str>, phones: Vec<VpnPhone> }
+
+@derive(std.Json)
+struct VpnWish { country: str }
+
+@derive(std.Json)
+struct VpnResult { country: str, ip: str, seen: str }
+
+struct Gate { id: str, name: str, country: str, ip: str, up: bool, phones: u64 }
+
+struct Seen { ip: str, country: str }
+
+fn profiles(home: str) -> str { "$home/Library/Application Support/ADB Monitor/proton" }
+
+pub fn valid_country(c: str) -> bool { c.len() == 2 && only(c, "abcdefghijklmnopqrstuvwxyz") }
+
+/// au of td-vpn-au-15-f17fa63812, as gateways were called before they could change their country
+pub fn old_country(gateway: str) -> str {
+    let parts = gateway.split("-")
+    if parts.len() > 3 && valid_country(parts[2]) { parts[2].clone() } else { "" }
+}
+
+/// What the page of Cloudflare says about who asks
+pub fn parse_trace(text: str) -> Seen {
+    let seen = Seen { ip: "", country: "" }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("ip=") { seen.ip = lines[i].replace("ip=", "") }
+        if lines[i].starts_with("loc=") { seen.country = std.text.lower(lines[i].replace("loc=", "")) }
+    }
+    seen
+}
+
+fn field(name: str, format: str) -> str needs { std.sys.Process } {
+    let ran = exec("docker", ["inspect", name.clone(), "--format", format.clone()], 10)
+    if ran.ok { "${ran.text.trim()}" } else { "" }
+}
+
+/// The gateway of a phone, or nothing
+fn gateway_of(name: str) -> str needs { std.sys.Process } {
+    let mode = field(name, "{{.HostConfig.NetworkMode}}")
+    if !mode.starts_with("container:") { return "" }
+    field(mode.replace("container:", ""), "{{.Name}}").replace("/", "")
+}
+
+fn inside(gateway: str, command: str, seconds: u64) -> Ran needs { std.sys.Process } {
+    exec("docker", ["exec", gateway.clone(), "sh", "-c", command.clone()], seconds)
+}
+
+fn handle_vpn_list(home: str, changes: std.sync.Mutex<Vec<Change>>) -> http.Response needs { std.sys.Process, std.sys.Fs } {
+    let countries = Vec.new<str>()
+    let files = try { std.sys.Fs.list(profiles(home))? } catch { _ => Vec.new() }
+    for i in 0..files.len() {
+        let country = files[i].name.replace("-test.ovpn", "")
+        if files[i].name.ends_with("-test.ovpn") && valid_country(country) { countries.push(country) }
+    }
+    let phones = Vec.new<VpnPhone>()
+    // docker is asked for all of them together: with a hundred phones, one after the other takes too long
+    let there = exec("docker", ["ps", "-a", "--filter", "name=^tinydroid", "--format", "{{.Names}}"], 10)
+    let gates = Vec.new<Gate>()
+    let found = exec("docker", ["ps", "--no-trunc", "--filter", "name=^td-", "--format", "{{.ID}}|{{.Names}}|{{.Status}}"], 10).text.lines()
+    for i in 0..found.len() {
+        let parts = found[i].split("|")
+        if parts.len() != 3 { continue }
+        let gate = Gate { id: parts[0].clone(), name: parts[1].clone(), country: old_country(parts[1]), ip: "", up: parts[2].contains("(healthy)"), phones: 0 }
+        let said = inside(gate.name, "cat /td.country 2>/dev/null; echo; cat /tmp/gluetun/ip 2>/dev/null", 5)
+        let lines = said.text.lines()
+        if said.ok && lines.len() > 0 && valid_country(lines[0]) { gate.country = lines[0].clone() }
+        if said.ok && lines.len() > 1 { gate.ip = "${lines[lines.len() - 1].trim()}" }
+        gates.push(gate)
+    }
+    let ask: Vec<str> = ["inspect", "--format", "{{.Name}}|{{.State.Running}}|{{.HostConfig.NetworkMode}}"]
+    let names = there.text.lines()
+    let some = false
+    for i in 0..names.len() { if there.ok && !serial_for(names[i]).is_empty() { ask.push(names[i].clone()); some = true } }
+    let rows = if some { exec("docker", move ask, 20).text.lines() } else { Vec.new() }
+    for i in 0..rows.len() {
+        let parts = rows[i].split("|")
+        if parts.len() != 3 { continue }
+        let name = parts[0].replace("/", "")
+        let phone = VpnPhone { on: parts[1] == "true", name: name.clone(), serial: serial_for(name), country: "", ip: "", up: false, stays: false, share: 0, to: "", step: "" }
+        for g in 0..gates.len() {
+            if parts[2] != "container:${gates[g].id}" { continue }
+            phone.country = gates[g].country.clone()
+            phone.ip = gates[g].ip.clone()
+            phone.up = gates[g].up
+            phone.stays = gates[g].name == "td-vpn-$name" || shared(gates[g].name)
+            if shared(gates[g].name) { gates[g].phones += 1; phone.share = g + 1 }
+        }
+        phones.push(phone)
+    }
+    // from the place of the gateway to how many have it
+    for i in 0..phones.len() { if phones[i].share > 0 { phones[i].share = gates[phones[i].share - 1].phones } }
+    // phones that are just made anew are not there for a moment
+    changes.with { mut all =>
+        for c in 0..all.len() {
+            let known = false
+            for i in 0..phones.len() {
+                if phones[i].name == all[c].name { known = true; phones[i].to = all[c].country.clone(); phones[i].step = all[c].step.clone() }
+            }
+            if !known && !serial_for(all[c].name).is_empty() { phones.push(VpnPhone { on: false, share: 0, name: all[c].name.clone(), serial: serial_for(all[c].name), country: "", ip: "", up: false, stays: false, to: all[c].country.clone(), step: all[c].step.clone() }) }
+        }
+    }
+    http.Response.json(200u16, VpnList { countries, phones })
+}
+
+fn say(changes: std.sync.Mutex<Vec<Change>>, name: str, step: str) {
+    changes.with { mut all => for i in 0..all.len() { if all[i].name == name { all[i].step = step.clone() } } }
+}
+
+/// Waits until something answers through the VPN.
+fn through(gateway: str, tries: u64) -> Seen needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..tries {
+        let ran = exec("docker", ["exec", gateway.clone(), "wget", "-qO-", "-T", "4", TRACE], 8)
+        if ran.ok {
+            let seen = parse_trace(ran.text)
+            if !seen.ip.is_empty() { return seen }
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    Seen { ip: "", country: "" }
+}
+
+/// "stopped" or "running". While it is stopped, the firewall of the gateway lets nothing out.
+fn tunnel(gateway: str, state: str) -> bool needs { std.sys.Process } {
+    let ran = inside(gateway, "printf 'PUT /v1/openvpn/status HTTP/1.0\\r\\nHost: x\\r\\nContent-Length: 20\\r\\n\\r\\n{\"status\":\"$state\"}' | nc -w 20 127.0.0.1 8000", 30)
+    ran.ok && ran.text.contains("\"$state\"")
+}
+
+fn profile(gateway: str, country: str, home: str) -> bool needs { std.sys.Process } {
+    exec("docker", ["cp", "-q", "${profiles(home)}/$country-test.ovpn", "$gateway:/td.ovpn"], 20).ok
+}
+
+/// gluetun asks for its address once, and does not know it if that fails. Then the page could not show it.
+fn known_as(gateway: str, ip: str) needs { std.sys.Process } {
+    let _ = inside(gateway, "[ -s /tmp/gluetun/ip ] || printf %s '$ip' > /tmp/gluetun/ip", 5)
+}
+
+/// Another country for a gateway that can do that: the phone stays on. The same country again is a new connection, mostly with another address.
+fn change_country(name: str, gateway: str, country: str, home: str, changes: std.sync.Mutex<Vec<Change>>) -> Result<Seen, str> needs { std.sys.Process, std.sys.Clock } {
+    let before = "${inside(gateway, "cat /td.country", 5).text.trim()}"
+    say(changes, name, "Leaving the old country")
+    if !profile(gateway, country, home) || !tunnel(gateway, "stopped") { return .Err("The VPN gateway does not answer") }
+    say(changes, name, "Connecting")
+    tunnel(gateway, "running")
+    let seen = through(gateway, 5)
+    if !seen.ip.is_empty() {
+        inside(gateway, "echo $country > /td.country", 5)
+        known_as(gateway, seen.ip)
+        return .Ok(seen)
+    }
+    if !valid_country(before) { return .Err("No connection. The phone is offline until another country works.") }
+    say(changes, name, "No connection, going back")
+    profile(gateway, before, home)
+    tunnel(gateway, "stopped")
+    tunnel(gateway, "running")
+    through(gateway, 5)
+    .Err("No connection to this country. The phone is back in ${std.text.upper(before)}.")
+}
+
+fn lines_of(name: str, format: str) -> Vec<str> needs { std.sys.Process } {
+    let all = Vec.new<str>()
+    let lines = field(name, format).lines()
+    for i in 0..lines.len() { if !lines[i].trim().is_empty() { all.push(lines[i].clone()) } }
+    all
+}
+
+/// The arguments of `docker create` for a gateway. `ports` are those that the computer sees, `inputs` those that the firewall lets in.
+fn gateway_creation(gateway: str, ports: Vec<str>, inputs: str, home: str) -> Vec<str> {
+    let g: Vec<str> = ["create", "--name", gateway.clone(), "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "--restart", "unless-stopped",
+        "-v", "${profiles(home)}/openvpn-user:/run/secrets/openvpn_user:ro", "-v", "${profiles(home)}/openvpn-password:/run/secrets/openvpn_password:ro",
+        "-e", "VPN_SERVICE_PROVIDER=custom", "-e", "VPN_TYPE=openvpn", "-e", "OPENVPN_CUSTOM_CONFIG=/td.ovpn", "-e", "FIREWALL_INPUT_PORTS=$inputs",
+        // after 6 seconds, as usual, a slow line is cut and comes back with another address
+        "-e", "HEALTH_VPN_DURATION_INITIAL=20s"]
+    for i in 0..ports.len() { g.push(ports[i].clone()) }
+    g.push(GLUETUN.clone())
+    g
+}
+
+// ---- One connection for many phones ----
+// The phones td-share-101 has are tinydroid-101 to tinydroid-125. They are in the network of the gateway, where each has a port of its own.
+
+/// How many phones have one connection
+const SHARE: u64 = 25
+
+pub fn shared(gateway: str) -> bool { gateway.starts_with("td-share-") }
+
+/// Is a phone left that has this gateway? `running`: only those that are on count
+fn needed(gateway: str, running: bool) -> bool needs { std.sys.Process } {
+    let ran = exec("docker", if running { ["ps", "-q", "--filter", "label=adb-monitor.vpn=$gateway"] } else { ["ps", "-aq", "--filter", "label=adb-monitor.vpn=$gateway"] }, 10)
+    // if docker does not say it, somebody could need it
+    !ran.ok || !ran.text.trim().is_empty()
+}
+
+struct Place { gateway: str, number: u64 }
+
+/// Waits for a shared gateway that is new or was off
+fn reaches(gateway: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if field(gateway, "{{.State.Health.Status}}") == "healthy" { return true }
+    let seen = through(gateway, 10)
+    if !seen.ip.is_empty() { known_as(gateway, seen.ip) }
+    !seen.ip.is_empty()
+}
+
+fn has(names: Vec<str>, wanted: str) -> bool {
+    let found = false
+    for i in 0..names.len() { if names[i] == wanted { found = true } }
+    found
+}
+
+/// A gateway of this country with room for one more phone. If there is none, one is made. It may still be connecting: see `reaches`.
+fn place(country: str, names: Vec<str>, home: str) -> Result<Place, str> needs { std.sys.Process, std.sys.Clock } {
+    for i in 0..names.len() {
+        if !shared(names[i]) { continue }
+        let gateway = names[i].clone()
+        let first: u64 = try { std.num.parse_u64(gateway.replace("td-share-", ""))? } catch { _ => continue }
+        for n in first..first + SHARE {
+            if has(names, "tinydroid-$n") { continue }
+            exec("docker", ["start", gateway.clone()], 60)
+            if inside(gateway, "cat /td.country", 5).text.trim() != country { break }
+            return .Ok(Place { gateway, number: n })
+        }
+    }
+    let busy = listening()
+    for b in 0..LAST / SHARE {
+        let first = 1 + b * SHARE
+        let last = first + SHARE - 1
+        let gateway = "td-share-$first"
+        if has(names, gateway) { continue }
+        let used = false
+        let inputs = ""
+        for n in first..last + 1 {
+            // docker says nothing if a program of the Mac has the port, and the phone could not be reached
+            if has(names, "tinydroid-$n") || has(busy, "${15555 + n}") || has(busy, "${VIEWERS + n}") { used = true; break }
+            inputs = "$inputs${if n == first { "" } else { "," }}${15555 + n},${VIEWERS + n}"
+        }
+        if used { continue }
+        let made = exec("docker", gateway_creation(gateway, ["-p", "127.0.0.1:${15555 + first}-${15555 + last}:${15555 + first}-${15555 + last}", "-p", "127.0.0.1:${VIEWERS + first}-${VIEWERS + last}:${VIEWERS + first}-${VIEWERS + last}"], inputs, home), 180)
+        if !made.ok { return .Err(made.text) }
+        if !profile(gateway, country, home) || !exec("docker", ["start", gateway.clone()], 60).ok || !inside(gateway, "echo $country > /td.country", 5).ok {
+            exec("docker", ["rm", "-f", "-v", gateway], 30)
+            return .Err("The VPN gateway does not start")
+        }
+        return .Ok(Place { gateway, number: first })
+    }
+    .Err("No number is free")
+}
+
+/// The ports where some program of this computer listens. (netstat says nothing when it is started from here.)
+fn listening() -> Vec<str> needs { std.sys.Process } { ports_of(exec("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn"], 10).text) }
+
+/// From lines such as n127.0.0.1:8765, n*:9011 and n[::1]:11434
+pub fn ports_of(text: str) -> Vec<str> {
+    let ports = Vec.new<str>()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if !lines[i].starts_with("n") || !lines[i].contains(":") { continue }
+        let at = lines[i].split(":")
+        ports.push(at[at.len() - 1].clone())
+    }
+    ports
+}
+
+test "ports that are taken" {
+    let ports = ports_of("p123\nf5\nn127.0.0.1:8765\nn*:9011\nn[::1]:11434\n")
+    assert ports.len() == 3
+    assert has(ports, "8765") && has(ports, "9011") && has(ports, "11434") && !has(ports, "123")
+}
+
+/// Makes the phone anew in another network, with the same data. If anything fails, the old one comes back.
+fn move_phone(name: str, old: str, country: str, home: str, changes: std.sync.Mutex<Vec<Change>>) -> Result<Seen, str> needs { std.sys.Process, std.sys.Clock } {
+    say(changes, name, "Preparing")
+    let gateway = "td-vpn-$name"
+    let backup = "td-backup-$name"
+    let serial = serial_for(name)
+    let port = serial.replace("127.0.0.1:", "")
+    let ports: Vec<str> = ["-p", "127.0.0.1:$port:5555", "-p", "127.0.0.1:${viewer_port(serial)}:8080"]
+    let direct = country == "none"
+    let command = lines_of(name, "{{range .Config.Cmd}}{{println .}}{{end}}")
+    let data = field(name, "{{range .Mounts}}{{if eq .Destination \"/data\"}}{{if eq .Type \"volume\"}}type=volume,source={{.Name}},target=/data{{else}}type=bind,source={{.Source}},target=/data{{end}}{{end}}{{end}}")
+    let image = field(name, "{{.Config.Image}}")
+    if command.is_empty() || data.is_empty() || image.is_empty() { return .Err("This phone was made in a way that the monitor does not know") }
+    let a: Vec<str> = ["create", "--name", name.clone(), "--platform", "linux/${field(name, "{{.ImageManifestDescriptor.Platform.Architecture}}")}", "--restart", field(name, "{{.HostConfig.RestartPolicy.Name}}"), "--mount", data]
+    let labels = lines_of(name, "{{range $$k, $$v := .Config.Labels}}{{println $$k $$v}}{{end}}")
+    for i in 0..labels.len() { if labels[i].starts_with("adb-monitor.") { a.push("--label"); a.push(labels[i].replace(" ", "=")) } }
+    let mounts = lines_of(name, "{{range .Mounts}}{{if ne .Destination \"/data\"}}{{printf \"type=bind,source=%s,target=%s%s\\n\" .Source .Destination (or (and .RW \"\") \",readonly\")}}{{end}}{{end}}")
+    for i in 0..mounts.len() { a.push("--mount"); a.push(mounts[i].clone()) }
+    if direct { a.push("--network"); a.push(network(try { std.num.parse_u64(name.replace("tinydroid-", ""))? } catch { _ => 0 })); for i in 0..ports.len() { a.push(ports[i].clone()) } } else { a.push("--network"); a.push("container:$gateway") }
+    a.push(image)
+    for i in 0..command.len() { a.push(command[i].clone()) }
+
+    if !direct {
+        // one that is left from a change that was cut off
+        if old != gateway { exec("docker", ["rm", "-f", gateway.clone()], 30) }
+        let made = exec("docker", gateway_creation(gateway, ports, "5555,8080", home), 180)
+        if !made.ok { return .Err(made.text) }
+        if !profile(gateway, country, home) { exec("docker", ["rm", "-f", gateway.clone()], 30); return .Err("The profile could not be copied") }
+    }
+    say(changes, name, "Restarting the phone")
+    // Tinydroid does not hear that it is to stop. In the background, apps write down what they still have in mind.
+    exec("adb", ["-s", serial.clone(), "shell", HOME_SCREEN.clone()], 8)
+    std.sys.Clock.sleep(std.time.seconds(2))
+    exec("adb", ["disconnect", serial.clone()], 8)
+    let stopped = exec("docker", ["stop", "-t", "1", name.clone()], 60)
+    let renamed = stopped.ok && exec("docker", ["rename", name.clone(), backup.clone()], 10).ok
+    let why = ""
+    let seen = Seen { ip: "", country: "" }
+    if !renamed { why = "The phone could not be stopped" } else {
+        if !old.is_empty() { exec("docker", ["stop", old.clone()], 60) }
+        if !direct {
+            say(changes, name, "Connecting")
+            let started = exec("docker", ["start", gateway.clone()], 60)
+            if started.ok { seen = through(gateway, 5) }
+            if seen.ip.is_empty() { why = if started.ok { "No connection to this country" } else { started.text } } else { inside(gateway, "echo $country > /td.country", 5); known_as(gateway, seen.ip) }
+        }
+        if why.is_empty() {
+            say(changes, name, "Starting the phone")
+            let made = exec("docker", move a, 60)
+            let ran = if made.ok { exec("docker", ["start", name.clone()], 60) } else { made }
+            if !ran.ok { why = ran.text }
+        }
+    }
+    if why.is_empty() {
+        // never with -v: the new phone has the same data
+        exec("docker", ["rm", backup.clone()], 30)
+        if !old.is_empty() { exec("docker", ["rm", old.clone()], 30) }
+        return .Ok(seen)
+    }
+    say(changes, name, "Going back")
+    if renamed { exec("docker", ["rm", "-f", name.clone()], 30) }
+    if !direct { exec("docker", ["rm", "-f", gateway.clone()], 30) }
+    if !old.is_empty() { exec("docker", ["start", old.clone()], 60); through(old, 5) }
+    if renamed { exec("docker", ["rename", backup.clone(), name.clone()], 10) }
+    exec("docker", ["start", name.clone()], 60)
+    .Err("$why. The phone is as it was before.")
+}
+
+fn handle_vpn_change(req: http.Request, home: str, changes: std.sync.Mutex<Vec<Change>>) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let name = req.param(0) ?? ""
+    if serial_for(name).is_empty() { return error_reply(400u16, "Unknown phone") }
+    let wish: VpnWish = try { req.json<VpnWish>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    let country = wish.country
+    if country != "none" {
+        if !valid_country(country) || !(try { std.sys.Fs.exists("${profiles(home)}/$country-test.ovpn")? } catch { _ => false }) { return error_reply(400u16, "There is no profile for this country") }
+    }
+    let free = begin(name, country, "Preparing", changes)
+    if !free { return error_reply(409u16, "This phone is changing its network already") }
+    let old = gateway_of(name)
+    // the connection of many changes for all of them, and only once at a time
+    if shared(old) && !begin(old, country, "Preparing", changes) { finish(name, changes); return error_reply(409u16, "The connection that this phone shares is changing already") }
+    let done: Result<Seen, str> = if field(name, "{{.State.Running}}") != "true" { .Err("Turn the phone on first") }
+        else if country == "none" && old.is_empty() { .Ok(Seen { ip: "", country: "" }) }
+        else if shared(old) && country == "none" { .Err("This phone shares its VPN with others and cannot leave it. Make a new one without VPN.") }
+        else if shared(old) { change_country(name, old, country, home, changes) }
+        else if !old.is_empty() && !old.starts_with("td-vpn-") { .Err("This phone is in the network of $old, which the monitor did not make") }
+        else if country != "none" && old == "td-vpn-$name" { change_country(name, old, country, home, changes) }
+        else { move_phone(name, old, country, home, changes) }
+    finish(name, changes)
+    if shared(old) { finish(old, changes) }
+    match done {
+        .Ok(seen) => http.Response.json(200u16, VpnResult { country, ip: seen.ip, seen: seen.country }),
+        .Err(why) => error_reply(502u16, why),
+    }
+}
+
+/// False if this phone is changing already
+fn begin(name: str, country: str, step: str, changes: std.sync.Mutex<Vec<Change>>) -> bool {
+    changes.with { mut all =>
+        let busy = false
+        for i in 0..all.len() { if all[i].name == name { busy = true } }
+        if !busy { all.push(Change { name: name.clone(), country: country.clone(), step: step.clone() }) }
+        !busy
+    }
+}
+fn finish(name: str, changes: std.sync.Mutex<Vec<Change>>) {
+    changes.with { mut all =>
+        let i = 0
+        while i < all.len() { if all[i].name == name { let _ = all.remove(i) ?? all[i].clone() } else { i += 1 } }
+    }
+}
+
+/// Starts a phone. One with a VPN starts only when its gateway is connected.
+fn turn_on(name: str, home: str, changes: std.sync.Mutex<Vec<Change>>) -> Result<Seen, str> needs { std.sys.Process, std.sys.Clock } {
+    let state = field(name, "{{.State.Running}}")
+    if state.is_empty() { return .Err("There is no $name") }
+    let seen = Seen { ip: "", country: "" }
+    if state == "true" { return .Ok(seen) }
+    let gateway = gateway_of(name)
+    if field(name, "{{.HostConfig.NetworkMode}}").starts_with("container:") {
+        if gateway.is_empty() { return .Err("The VPN gateway of this phone is gone") }
+        say(changes, name, "Connecting")
+        let started = exec("docker", ["start", gateway.clone()], 60)
+        if !started.ok { return .Err(started.text) }
+        seen = through(gateway, 6)
+        if seen.ip.is_empty() && gateway == "td-vpn-$name" {
+            // perhaps its server is gone: once more with a fresh profile
+            let country = "${inside(gateway, "cat /td.country", 5).text.trim()}"
+            if valid_country(country) && profile(gateway, country, home) && tunnel(gateway, "stopped") {
+                tunnel(gateway, "running")
+                seen = through(gateway, 5)
+            }
+        }
+        if seen.ip.is_empty() {
+            if !shared(gateway) { exec("docker", ["stop", "-t", "3", gateway], 30) }
+            return .Err("The VPN does not connect. The phone stays off.")
+        }
+    }
+    if !seen.ip.is_empty() { known_as(gateway, seen.ip) }
+    say(changes, name, "Starting the phone")
+    let ran = exec("docker", ["start", name.clone()], 60)
+    if ran.ok { .Ok(seen) } else { .Err(ran.text) }
+}
+
+/// Stops a phone and then its gateway, which gives the connection back to Proton. Nothing is deleted.
+fn turn_off(name: str) -> Result<Seen, str> needs { std.sys.Process, std.sys.Clock } {
+    let state = field(name, "{{.State.Running}}")
+    if state.is_empty() { return .Err("There is no $name") }
+    let gateway = gateway_of(name)
+    if state == "true" {
+        let serial = serial_for(name)
+        // Tinydroid does not hear that it is to stop. In the background, apps write down what they still have in mind.
+        exec("adb", ["-s", serial.clone(), "shell", HOME_SCREEN.clone()], 8)
+        std.sys.Clock.sleep(std.time.seconds(2))
+        exec("adb", ["disconnect", serial], 8)
+        let stopped = exec("docker", ["stop", "-t", "1", name.clone()], 60)
+        if !stopped.ok { return .Err(stopped.text) }
+    }
+    if gateway.starts_with("td-vpn-") || shared(gateway) && !needed(gateway, true) {
+        let stopped = exec("docker", ["stop", "-t", "3", gateway], 60)
+        if !stopped.ok { return .Err("The phone is off, but its VPN is not: ${stopped.text}") }
+    }
+    .Ok(Seen { ip: "", country: "" })
+}
+
+fn handle_turn(req: http.Request, on: bool, home: str, changes: std.sync.Mutex<Vec<Change>>) -> http.Response needs { std.sys.Process, std.sys.Clock } {
+    let name = req.param(0) ?? ""
+    if serial_for(name).is_empty() { return error_reply(400u16, "Unknown phone") }
+    if !begin(name, if on { "on" } else { "off" }, "Preparing", changes) { return error_reply(409u16, "This phone is changing already") }
+    let done = if on { turn_on(name, home, changes) } else { turn_off(name) }
+    finish(name, changes)
+    match done {
+        .Ok(_) => http.Response.no_content(),
+        .Err(why) => error_reply(502u16, why),
+    }
+}
+
+/// Deletes a Tinydroid for good: the phone, its data, and the gateway of its VPN.
+fn handle_delete(req: http.Request, changes: std.sync.Mutex<Vec<Change>>) -> http.Response needs { std.sys.Process } {
+    let name = req.param(0) ?? ""
+    let serial = serial_for(name)
+    if serial.is_empty() { return error_reply(400u16, "Unknown phone") }
+    let busy = changes.with { mut all =>
+        let found = false
+        for i in 0..all.len() { if all[i].name == name { found = true } }
+        found
+    }
+    if busy { return error_reply(409u16, "This phone is changing its network. Wait until that is done.") }
+    if field(name, "{{.Name}}").is_empty() { return error_reply(404u16, "There is no $name any more") }
+    let gateway = gateway_of(name)
+    let data = field(name, "{{range .Mounts}}{{if and (eq .Destination \"/data\") (eq .Type \"volume\")}}{{.Name}}{{end}}{{end}}")
+    exec("adb", ["disconnect", serial], 8)
+    let gone = exec("docker", ["rm", "-f", name.clone()], 60)
+    if !gone.ok { return error_reply(502u16, gone.text) }
+    if gateway.starts_with("td-vpn-") || shared(gateway) && !needed(gateway, false) { exec("docker", ["rm", "-f", "-v", gateway], 60) }
+    // docker refuses if another phone has the same data
+    if !data.is_empty() {
+        let left = exec("docker", ["volume", "rm", data], 30)
+        if !left.ok { return error_reply(502u16, "The phone is deleted, but its data is still there: ${left.text}") }
+    }
+    http.Response.no_content()
+}
+
+test "countries and gateways" {
+    assert valid_country("jp")
+    assert !valid_country("../")
+    assert !valid_country("JP")
+    assert old_country("td-vpn-au-15-f17fa63812") == "au"
+    assert old_country("td-vpn-tinydroid-14") == ""
+    let seen = parse_trace("fl=1\nip=1.2.3.4\nts=1\nloc=JP\n")
+    assert seen.ip == "1.2.3.4"
+    assert seen.country == "jp"
+}

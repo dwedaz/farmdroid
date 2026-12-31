@@ -1,0 +1,759 @@
+namespace adb_monitor
+
+pub const PORT: u16 = 8765
+const MAX_BODY: u64 = 536_870_912
+// Opens the home screen on older Tinydroids too, which refuse key events while a released app is in front.
+const HOME_SCREEN: str = "am start -a android.intent.action.MAIN -c android.intent.category.HOME"
+
+@derive(std.Json)
+pub struct Device {
+    serial: str
+    model: str
+    state: str
+    transport: Option<u64>
+    /// Port of the page through which a person uses a Tinydroid, 0 for other phones.
+    viewer: u64
+}
+
+@derive(std.Json)
+struct Link { url: str }
+
+@derive(std.Json)
+struct WebQuestion { method: str, params: str }
+
+@derive(std.Json)
+struct AgentQuestion { role: str, model: str, question: str }
+
+@derive(std.Json)
+struct ShellCommand { command: str }
+
+@derive(std.Json)
+struct ShellResult { ok: bool, output: str }
+
+@derive(std.Json)
+struct Address { address: str, code: str }
+
+@derive(std.Json)
+struct PowerAction { action: str }
+
+@derive(std.Json)
+struct AppAction { package: str, action: str }
+
+@derive(std.Json)
+struct AppInfo { package: str, version: str }
+
+@derive(std.Json)
+struct Instance { name: str, state: str, serial: str, kind: str }
+
+@derive(std.Json)
+struct Failure { error: str }
+
+struct Ran { ok: bool, text: str }
+
+fn exec(program: str, move args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return Ran { ok: false, text: "$program did not run or took longer than $seconds seconds" },
+    }
+    let ok = out.status is .Code { code: 0 }
+    let text = out.stdout.clone()
+    if !out.stderr.trim().is_empty() {
+        text = "$text${out.stderr}"
+    }
+    Ran { ok, text }
+}
+
+fn adb(id: str, move rest: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push("-t")
+    args.push(id.clone())
+    for i in 0..rest.len() { args.push(rest[i].clone()) }
+    exec("adb", move args, seconds)
+}
+
+fn shell(id: str, command: str, seconds: u64) -> Ran needs { std.sys.Process } {
+    adb(id, ["shell", command.clone()], seconds)
+}
+
+pub fn quote(text: str) -> str {
+    let inner = text.replace("'", "'\\''")
+    "'$inner'"
+}
+
+pub fn only(text: str, allowed: str) -> bool {
+    if text.is_empty() || text.starts_with("-") { return false }
+    let bytes = std.bytes.of_str(text)
+    let set = std.bytes.of_str(allowed)
+    for i in 0..bytes.len() {
+        if !set.contains(bytes[i]) { return false }
+    }
+    true
+}
+
+pub fn valid_id(id: str) -> bool { only(id, "0123456789") }
+pub fn valid_package(name: str) -> bool { only(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._") }
+pub fn valid_address(text: str) -> bool { only(text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]") }
+
+/// Tinydroid containers publish adb on a port derived from their number.
+/// The highest number of a phone. Above it, the adb ports would come to those of the viewers.
+pub const LAST: u64 = 7000
+
+/// The viewer of tinydroid-7 is at port 23007. Around 8080 there are too many other programs.
+pub const VIEWERS: u64 = 23000
+
+pub fn container_for(serial: str) -> str {
+    if !serial.starts_with("127.0.0.1:") { return "" }
+    let port: u64 = try { std.num.parse_u64(serial.replace("127.0.0.1:", ""))? } catch { _ => 0 }
+    if port == 5555 { return "tinydroid" }
+    if port == 15555 { return "tinydroid-1" }
+    if port > 15556 && port <= 15555 + LAST { return "tinydroid-${port - 15555}" }
+    ""
+}
+
+pub fn viewer_port(serial: str) -> u64 {
+    let container = container_for(serial)
+    if container.is_empty() { return 0 }
+    if container == "tinydroid" { return VIEWERS }
+    let n: u64 = try { std.num.parse_u64(container.replace("tinydroid-", ""))? } catch { _ => return 0 }
+    VIEWERS + n
+}
+
+pub fn serial_for(container: str) -> str {
+    if container == "tinydroid" { return "127.0.0.1:5555" }
+    if !container.starts_with("tinydroid-") { return "" }
+    let n: u64 = try { std.num.parse_u64(container.replace("tinydroid-", ""))? } catch { _ => 0 }
+    if n == 0 || n > LAST { return "" }
+    if n == 1 { return "127.0.0.1:15555" }
+    "127.0.0.1:${15555 + n}"
+}
+
+pub fn parse_devices(output: str) -> Vec<Device> {
+    let result = Vec.new<Device>()
+    let lines = output.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].replace("\t", " ")
+        if line.trim().is_empty() || line.starts_with("List of") || line.starts_with("*") { continue }
+        let parts = line.split(" ")
+        let non_empty = Vec.new<str>()
+        for j in 0..parts.len() {
+            let p = parts[j].trim()
+            if !p.is_empty() {
+                non_empty.push(p.clone())
+            }
+        }
+        if non_empty.len() < 2 { continue }
+        let serial = non_empty[0].clone()
+        let state = non_empty[1].clone()
+        let model = "Android"
+        let transport: Option<u64> = .None
+        for k in 2..non_empty.len() {
+            let field = non_empty[k]
+            if field.starts_with("model:") {
+                model = field.replace("model:", "").replace("_", " ")
+            }
+            if field.starts_with("transport_id:") {
+                let id_str = field.replace("transport_id:", "")
+                transport = try {
+                    .Some(std.num.parse_u64(id_str)?)
+                } catch {
+                    _ => .None,
+                }
+            }
+        }
+        let viewer = if model == "Tinydroid" { viewer_port(serial) } else { 0 }
+        result.push(Device { serial, model, state, transport, viewer })
+    }
+    result
+}
+
+fn get_devices() -> Vec<Device> needs { std.sys.Process } {
+    parse_devices(exec("adb", ["devices", "-l"], 8).text)
+}
+
+pub fn parse_foreground(output: str) -> str {
+    let lines = output.lines()
+    for i in 0..lines.len() {
+        if !lines[i].contains("visible=true") { continue }
+        let after = lines[i].split("topActivity=ComponentInfo{")
+        if after.len() > 1 { return after[1].split("/")[0].clone() }
+    }
+    ""
+}
+
+fn foreground_app(id: str) -> str needs { std.sys.Process } {
+    parse_foreground(shell(id, "am stack list", 8).text)
+}
+
+fn error_reply(status: u16, message: str) -> http.Response {
+    http.Response.json(status, Failure { error: message.trim().clone() })
+}
+
+/// 204 when the command worked, 502 with what it said when it did not.
+fn reply(ran: Ran) -> http.Response {
+    if ran.ok && !ran.text.contains("Error:") && !ran.text.contains("Exception") {
+        http.Response.no_content()
+    } else {
+        error_reply(502u16, if ran.text.trim().is_empty() { "The device refused the command" } else { ran.text })
+    }
+}
+
+/// Only pages served by this server may use it: the Host check stops DNS rebinding.
+pub fn trusted(host: str, origin: str) -> bool {
+    if host != "127.0.0.1:$PORT" && host != "localhost:$PORT" { return false }
+    origin.is_empty() || origin == "http://$host"
+}
+
+fn serve_file(path: str, ct: str) -> http.Response needs { std.sys.Fs } {
+    let content = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return http.Response.status(404u16),
+    }
+    http.Response.ok(move content).with_content_type(ct).with_header("Cache-Control", "no-cache")
+}
+
+pub fn parse_packages(output: str) -> Vec<AppInfo> {
+    let result = Vec.new<AppInfo>()
+    let lines = output.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.starts_with("package:") { continue }
+        let parts = line.replace("package:", "").split(" ")
+        let version = ""
+        for j in 1..parts.len() {
+            if parts[j].starts_with("versionCode:") { version = parts[j].replace("versionCode:", "") }
+        }
+        result.push(AppInfo { package: parts[0].clone(), version })
+    }
+    result
+}
+
+fn query_path(req: http.Request) -> str {
+    let raw = std.text.from_utf8_lossy(req.query())
+    if !raw.starts_with("path=") { return "" }
+    let text = ""
+    try { std.enc.push_percent_decode(mut text, raw.replace("path=", ""))? } catch { _ => return "" }
+    text
+}
+
+fn handle_screen(id: str) -> http.Response needs { std.sys.Process } {
+    let cmd = std.sys.command("adb")
+    cmd.args = ["-t", id.clone(), "exec-out", "screencap", "-p"]
+    cmd.timeout_ns = 8_000_000_000
+    let out = try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        _ => return error_reply(502u16, "Screenshot not available"),
+    }
+    if out.stdout.len() < 8 || out.stdout[0] != 0x89u8 || out.truncated || out.timed_out {
+        return error_reply(502u16, "Screenshot not available")
+    }
+    http.Response.bytes(200u16, out.stdout.clone()).with_content_type("image/png").with_header("Cache-Control", "no-store")
+}
+
+/// Can this phone show web pages? Then Chromium is in its container (see image/Dockerfile).
+fn shows_pages(id: str) -> bool needs { std.sys.Process } {
+    let (serial, _) = serial_of(id)
+    let container = container_for(serial)
+    !container.is_empty() && exec("docker", ["inspect", "--format", "{{.Config.Image}}", container], 10).text.contains("farmdroid-phone")
+}
+
+/// One question of an agent to Claude Code on this Mac. What the agent is told to be is in agent/, not in the request.
+fn handle_agent(req: http.Request, www_root: str) -> http.Response needs { std.sys.Process } {
+    let ask: AgentQuestion = try { req.json<AgentQuestion>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    if ask.role != "pilot" && ask.role != "report" { return error_reply(400u16, "Unknown role") }
+    if ask.model != "sonnet" && ask.model != "haiku" && ask.model != "opus" { return error_reply(400u16, "Unknown model") }
+    if ask.question.is_empty() || ask.question.starts_with("-") || ask.question.len() > 200000 { return error_reply(400u16, "Invalid question") }
+    let ran = exec("${std.path.parent(www_root) ?? ""}/agent/ask", [ask.role, ask.model, ask.question], 150)
+    if ran.ok { http.Response.ok(ran.text) } else { error_reply(502u16, ran.text) }
+}
+
+/// Asks the web page that is in front on a phone, in the language of Chromium's DevTools. The answer is Chromium's, or "no page".
+fn handle_web(req: http.Request, id: str, www_root: str) -> http.Response needs { std.sys.Process } {
+    let ask: WebQuestion = try { req.json<WebQuestion>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    if ask.method != "Runtime.evaluate" && ask.method != "Input.insertText" && ask.method != "Input.dispatchMouseEvent" { return error_reply(400u16, "Unknown question") }
+    if !ask.params.starts_with("{") || ask.params.len() > 60000 { return error_reply(400u16, "Invalid question") }
+    if !shows_pages(id) { return http.Response.ok("no page") }
+    let (serial, _) = serial_of(id)
+    let container = container_for(serial)
+    let ran = exec("docker", ["exec", container.clone(), "web-ask", ask.method, ask.params], 15)
+    if ran.ok { return http.Response.ok(ran.text) }
+    if !ran.text.contains("executable file not found") { return error_reply(502u16, ran.text) }
+    // a phone from before there were questions
+    let image = "${std.path.parent(www_root) ?? ""}/image"
+    let files: Vec<str> = ["web", "web-between", "web-ask"]
+    for i in 0..files.len() {
+        let copied = exec("docker", ["cp", "$image/${files[i]}", "$container:/usr/local/bin/${files[i]}"], 15)
+        if !copied.ok { return error_reply(502u16, copied.text) }
+    }
+    exec("docker", ["exec", container, "chmod", "755", "/usr/local/bin/web", "/usr/local/bin/web-between", "/usr/local/bin/web-ask"], 10)
+    error_reply(409u16, "This phone has just learnt to find things on web pages. Go to its home screen for 15 seconds, open the page again and repeat the step.")
+}
+
+fn handle_url(req: http.Request, id: str, home: str, www_root: str) -> http.Response needs { std.sys.Process, std.sys.Fs } {
+    let link: Link = try { req.json<Link>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    let url = link.url.trim()
+    if !url.contains(":") || url.contains(" ") || url.contains("\n") || url.len() > 8192 {
+        return error_reply(400u16, "Use a full address, such as https://example.com")
+    }
+    let target = quote(url)
+    let component = ""
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let packages = shell(id, "pm list packages", 8).text
+        if packages.contains("package:org.mozilla.firefox") {
+            component = " -n org.mozilla.firefox/org.mozilla.fenix.IntentReceiverActivity"
+        } else if packages.contains("package:id.tinydroid.home") && shows_pages(id) && (packages.contains("package:de.baumann.browser") || adb(id, ["install", "-r", "${apps_dir(www_root)}/FOSS Browser.apk"], 120).ok) {
+            component = " -p de.baumann.browser"
+        } else if packages.contains("package:id.tinydroid.home") {
+            // Without a browser Tinydroid hands links to the host computer, which nobody sees here.
+            if !packages.contains("package:local.popphone.browser") {
+                let apk = "$home/Library/Application Support/ADB Monitor/BrowserRingan.apk"
+                let installed = adb(id, ["install", "-r", apk], 120)
+                if !installed.ok { return error_reply(502u16, "This device has no browser. Install one with the APK button first.") }
+            }
+            component = " -n local.popphone.browser/.Browser"
+        }
+    }
+    reply(shell(id, "am start -a android.intent.action.VIEW -d $target$component", 15))
+}
+
+fn handle_rotate(id: str) -> http.Response needs { std.sys.Process } {
+    let current = shell(id, "wm user-rotation", 8)
+    let next = if current.text.trim() == "lock 1" { "0" } else { "1" }
+    reply(shell(id, "wm user-rotation lock $next", 8))
+}
+
+fn handle_test_imei(req: http.Request, id: str) -> http.Response needs { std.sys.Process } {
+    let value: str = try { req.json<str>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    if value.len() != 15 || !valid_id(value) { return error_reply(400u16, "IMEI must be 15 digits") }
+    reply(shell(id, "settings put global tinydroid_test_imei $value", 8))
+}
+
+fn handle_logcat(id: str) -> http.Response needs { std.sys.Process } {
+    let ran = adb(id, ["logcat", "-d", "-v", "threadtime"], 20)
+    if ran.ok { http.Response.ok(ran.text.clone()) } else { error_reply(502u16, ran.text) }
+}
+
+pub fn parse_crashes(output: str) -> Vec<str> {
+    let crashes = Vec.new<str>()
+    let lines = output.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.contains("FATAL EXCEPTION") || line.contains("Fatal signal") || line.contains("ANR in ") || (line.contains("AndroidRuntime") && line.contains("Process:")) {
+            crashes.push(line.clone())
+        }
+    }
+    crashes
+}
+
+fn handle_info(id: str) -> http.Response needs { std.sys.Process } {
+    let ran = shell(id, "echo model=$(getprop ro.product.model); echo android=$(getprop ro.build.version.release); echo sdk=$(getprop ro.build.version.sdk); echo abi=$(getprop ro.product.cpu.abi); echo screen=$(wm size); echo density=$(wm density); echo android_id=$(settings get secure android_id); echo test_imei=$(settings get global tinydroid_test_imei); echo uptime=$(uptime)", 10)
+    if !ran.ok { return error_reply(502u16, ran.text) }
+    let fields = Map.new<str, str>()
+    let lines = ran.text.lines()
+    for i in 0..lines.len() {
+        let parts = lines[i].split("=")
+        if parts.len() < 2 { continue }
+        let value = parts[1].replace("Physical size: ", "").replace("Physical density: ", "").trim().clone()
+        if !value.is_empty() && value != "null" { fields.insert(parts[0].clone(), value) }
+    }
+    http.Response.json(200u16, fields)
+}
+
+fn handle_close(id: str) -> http.Response needs { std.sys.Process } {
+    let package = foreground_app(id)
+    if package.is_empty() { return error_reply(502u16, "Cannot detect the foreground app") }
+    if package == "id.tinydroid.home" || package.contains("launcher") { return http.Response.no_content() }
+    let ran = shell(id, "am force-stop ${quote(package)}", 8)
+    shell(id, HOME_SCREEN, 8)
+    reply(ran)
+}
+
+fn handle_close_all(id: str) -> http.Response needs { std.sys.Process } {
+    let ran = shell(id, "pm list packages -3", 8)
+    if !ran.ok { return error_reply(502u16, ran.text) }
+    let packages = parse_packages(ran.text)
+    let script = HOME_SCREEN.clone()
+    for i in 0..packages.len() {
+        if valid_package(packages[i].package) && packages[i].package != "id.tinydroid.home" {
+            script = "$script; am force-stop ${packages[i].package}"
+        }
+    }
+    reply(shell(id, script, 60))
+}
+
+fn with_upload(req: http.Request, id: str, temp: str, suffix: str, use_file: |str| -> Ran) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let path = "$temp/adb-monitor-$id-${std.sys.Clock.now()}$suffix"
+    try {
+        std.sys.Fs.write(path, req.body_bytes().to_vec())?
+    } catch {
+        _ => return error_reply(500u16, "Could not store the upload on this computer"),
+    }
+    let ran = use_file(path)
+    try { std.sys.Fs.remove(path)? } catch { _ => () }
+    reply(ran)
+}
+
+fn handle_apk(req: http.Request, id: str, temp: str) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let data = req.body_bytes()
+    if data.len() < 4 || data[0] != 0x50u8 || data[1] != 0x4bu8 { return error_reply(415u16, "This is not an APK file") }
+    with_upload(req, id, temp, ".apk", |path| adb(id, ["install", "-r", path.clone()], 300))
+}
+
+fn handle_push(req: http.Request, id: str, temp: str) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let target = query_path(req)
+    if !target.starts_with("/") { return error_reply(400u16, "The path on the device must be absolute") }
+    with_upload(req, id, temp, ".bin", |path| adb(id, ["push", path.clone(), target.clone()], 300))
+}
+
+fn handle_pull(req: http.Request, id: str) -> http.Response needs { std.sys.Process } {
+    let source = query_path(req)
+    if !source.starts_with("/") { return error_reply(400u16, "The path on the device must be absolute") }
+    let cmd = std.sys.command("adb")
+    cmd.args = ["-t", id.clone(), "shell", "cat ${quote(source)}"]
+    cmd.timeout_ns = 300_000_000_000
+    let out = try {
+        std.sys.run_bytes(cmd, MAX_BODY)?
+    } catch {
+        _ => return error_reply(502u16, "Could not read the file"),
+    }
+    if !(out.status is .Code { code: 0 }) || out.truncated || out.timed_out {
+        return error_reply(502u16, "Could not read the file (512 MiB is the limit)")
+    }
+    http.Response.bytes(200u16, out.stdout.clone()).with_content_type("application/octet-stream").with_header("Content-Disposition", "attachment")
+}
+
+fn handle_shell(req: http.Request, id: str) -> http.Response needs { std.sys.Process } {
+    let body: ShellCommand = try { req.json<ShellCommand>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    if body.command.trim().is_empty() { return error_reply(400u16, "Empty command") }
+    let ran = shell(id, body.command, 60)
+    http.Response.json(200u16, ShellResult { ok: ran.ok, output: ran.text.clone() })
+}
+
+fn handle_app_action(req: http.Request, id: str) -> http.Response needs { std.sys.Process } {
+    let body: AppAction = try { req.json<AppAction>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    let name = body.package
+    if !valid_package(name) { return error_reply(400u16, "Invalid package name") }
+    if body.action == "start" {
+        return reply(shell(id, "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p $name", 15))
+    }
+    if body.action == "stop" { return reply(shell(id, "am force-stop $name", 8)) }
+    if body.action != "clear" && body.action != "uninstall" { return error_reply(400u16, "Unknown action") }
+    let ran = shell(id, "pm ${body.action} $name", 60)
+    if ran.text.contains("Success") { http.Response.no_content() } else { error_reply(502u16, ran.text) }
+}
+
+fn serial_of(id: str) -> (str, str) needs { std.sys.Process } {
+    let devices = get_devices()
+    for i in 0..devices.len() {
+        if devices[i].transport is .Some(t) {
+            if "$t" == id { return (devices[i].serial.clone(), devices[i].model.clone()) }
+        }
+    }
+    ("", "")
+}
+
+fn handle_power(req: http.Request, id: str) -> http.Response needs { std.sys.Process } {
+    let body: PowerAction = try { req.json<PowerAction>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    let off = body.action == "off"
+    if !off && body.action != "reboot" { return error_reply(400u16, "Unknown action") }
+    let (serial, model) = serial_of(id)
+    if serial.is_empty() { return error_reply(404u16, "The device is no longer connected") }
+    if model != "Tinydroid" {
+        return reply(if off { shell(id, "reboot -p", 15) } else { adb(id, ["reboot"], 15) })
+    }
+    let container = container_for(serial)
+    if container.is_empty() { return error_reply(502u16, "No Droid container belongs to $serial") }
+    let ran = exec("docker", [if off { "stop" } else { "restart" }, container], 60)
+    if ran.ok { exec("adb", ["disconnect", serial], 8) }
+    reply(ran)
+}
+
+fn handle_connect(req: http.Request, verb: str) -> http.Response needs { std.sys.Process } {
+    let body: Address = try { req.json<Address>()? } catch { _ => return error_reply(400u16, "Invalid request body") }
+    if !valid_address(body.address) { return error_reply(400u16, "Use an address such as 192.168.1.20:5555") }
+    let ran = if verb == "pair" {
+        if !valid_id(body.code) { return error_reply(400u16, "The pairing code has digits only") }
+        exec("adb", ["pair", body.address.clone(), body.code.clone()], 20)
+    } else {
+        exec("adb", [verb.clone(), body.address.clone()], 20)
+    }
+    // adb exits with 0 even when it could not connect.
+    let said = ran.text
+    if ran.ok && (said.contains("connected to") || said.starts_with("disconnected") || said.contains("Successfully paired")) && !said.contains("failed") {
+        http.Response.no_content()
+    } else {
+        error_reply(502u16, said)
+    }
+}
+
+fn handle_instances() -> http.Response needs { std.sys.Process } {
+    let ran = exec("docker", ["ps", "-a", "--filter", "name=^tinydroid", "--format", "{{.Names}} {{.State}} {{.Label \"adb-monitor.kind\"}}"], 10)
+    let result = Vec.new<Instance>()
+    if ran.ok {
+        let lines = ran.text.lines()
+        for i in 0..lines.len() {
+            let parts = lines[i].split(" ")
+            let serial = serial_for(parts[0])
+            if parts.len() > 1 && !serial.is_empty() {
+                result.push(Instance { name: parts[0].clone(), state: parts[1].clone(), serial, kind: if parts.len() > 2 { parts[2].clone() } else { "" } })
+            }
+        }
+    }
+    http.Response.json(200u16, result)
+}
+
+@derive(std.Json)
+struct Load { text: str }
+
+/// What the computer and the containers use just now, as the programs say it; the page reads it. Each takes about two seconds.
+fn handle_load(mac: bool) -> http.Response needs { std.sys.Process } {
+    let ran = if mac { exec("sh", ["-c", "sysctl -n hw.memsize hw.ncpu; vm_stat; top -l 2 -n 0 -s 1 | grep 'CPU usage' | tail -1"], 15) }
+        else { exec("docker", ["stats", "--no-stream", "--format", "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}"], 30) }
+    if ran.ok { http.Response.json(200u16, Load { text: ran.text }) } else { error_reply(502u16, ran.text) }
+}
+
+fn handle_adb_key(home: str) -> http.Response needs { std.sys.Fs } {
+    serve_file("$home/.android/adbkey.pub", "text/plain; charset=utf-8")
+}
+
+layer MonitorWorker(www_root: str, home: str, temp: str, changes: std.sync.Mutex<Vec<Change>>): http.WorkerHandler needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        .Reply(answer(req, www_root, home, temp, changes))
+    }
+}
+
+fn answer(req: http.Request, www_root: str, home: str, temp: str, changes: std.sync.Mutex<Vec<Change>>) -> http.Response needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !trusted(req.header("host") ?? "", req.header("origin") ?? "") { return error_reply(403u16, "Forbidden") }
+    let route = req.route_id()
+    if route == 1u32 { return serve_file("$www_root/index.html", "text/html; charset=utf-8") }
+    if route == 2u32 { return serve_file("$www_root/app.js", "text/javascript; charset=utf-8") }
+    if route == 3u32 { return http.Response.json(200u16, get_devices()) }
+    if route == 4u32 { return handle_instances() }
+    if route == 35u32 { return handle_load(true) }
+    if route == 36u32 { return handle_load(false) }
+    if route == 5u32 { return handle_turn(req, true, home, changes) }
+    if route == 6u32 { return handle_adb_key(home) }
+    if route == 7u32 { return handle_connect(req, "connect") }
+    if route == 8u32 { return handle_connect(req, "disconnect") }
+    if route == 9u32 { return handle_connect(req, "pair") }
+    if route == 28u32 { return handle_create(req, std.path.parent(std.path.parent(www_root) ?? "") ?? "", home, changes) }
+    if route == 34u32 { return handle_turn(req, false, home, changes) }
+    if route == 33u32 { return handle_delete(req, changes) }
+    if route == 38u32 { return handle_agent(req, www_root) }
+    if route == 31u32 { return http.Response.json(200u16, default_apps(www_root)) }
+    if route == 29u32 { return handle_vpn_list(home, changes) }
+    if route == 30u32 { return handle_vpn_change(req, home, changes) }
+    let id = req.param(0) ?? ""
+    if !valid_id(id) { return error_reply(400u16, "Invalid device") }
+    if route == 10u32 { return handle_screen(id) }
+    if route == 11u32 { return handle_url(req, id, home, www_root) }
+    if route == 37u32 { return handle_web(req, id, www_root) }
+    if route == 12u32 { return handle_rotate(id) }
+    if route == 13u32 { return handle_test_imei(req, id) }
+    if route == 14u32 { return handle_logcat(id) }
+    if route == 15u32 { return http.Response.json(200u16, parse_crashes(adb(id, ["logcat", "-d", "-v", "time"], 20).text)) }
+    if route == 16u32 { return handle_info(id) }
+    if route == 17u32 { return http.Response.ok(foreground_app(id)) }
+    if route == 18u32 { return handle_close(id) }
+    if route == 19u32 { return handle_close_all(id) }
+    if route == 20u32 { return handle_apk(req, id, temp) }
+    if route == 21u32 { return handle_push(req, id, temp) }
+    if route == 22u32 { return handle_pull(req, id) }
+    if route == 23u32 { return handle_shell(req, id) }
+    if route == 24u32 {
+        let third = if std.text.from_utf8_lossy(req.query()) == "system=1" { "" } else { " -3" }
+        let ran = shell(id, "pm list packages --show-versioncode$third", 15)
+        return if ran.ok { http.Response.json(200u16, parse_packages(ran.text)) } else { error_reply(502u16, ran.text) }
+    }
+    if route == 25u32 { return handle_app_action(req, id) }
+    if route == 26u32 { return handle_power(req, id) }
+    if route == 32u32 { return handle_default_app(req, id, www_root) }
+    http.Response.status(404u16)
+}
+
+layer MonitorExchange(watchers: std.sync.Channel<Watcher>): http.Exchange needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let work = http.BodyPlan.Worker { max_bytes: .None }
+        let get = http.Method.Get
+        let post = http.Method.Post
+        b.add_with_plan(get, "/", 1u32, work)?
+        b.add_with_plan(get, "/app.js", 2u32, work)?
+        b.add_with_plan(get, "/devices", 3u32, work)?
+        b.add_with_plan(get, "/instances", 4u32, work)?
+        b.add_with_plan(post, "/instances/{name}/start", 5u32, work)?
+        b.add_with_plan(get, "/adb-key", 6u32, work)?
+        b.add_with_plan(post, "/connect", 7u32, work)?
+        b.add_with_plan(post, "/disconnect", 8u32, work)?
+        b.add_with_plan(post, "/pair", 9u32, work)?
+        b.add_with_plan(get, "/screen/{id}", 10u32, work)?
+        b.add_with_plan(post, "/devices/{id}/url", 11u32, work)?
+        b.add_with_plan(post, "/devices/{id}/rotate", 12u32, work)?
+        b.add_with_plan(post, "/devices/{id}/test-imei", 13u32, work)?
+        b.add_with_plan(post, "/devices/{id}/logcat", 14u32, work)?
+        b.add_with_plan(post, "/devices/{id}/crashes", 15u32, work)?
+        b.add_with_plan(post, "/devices/{id}/info", 16u32, work)?
+        b.add_with_plan(post, "/devices/{id}/current-app", 17u32, work)?
+        b.add_with_plan(post, "/devices/{id}/close", 18u32, work)?
+        b.add_with_plan(post, "/devices/{id}/close-all", 19u32, work)?
+        b.add_with_plan(post, "/devices/{id}/apk", 20u32, work)?
+        b.add_with_plan(post, "/devices/{id}/file", 21u32, work)?
+        b.add_with_plan(get, "/devices/{id}/file", 22u32, work)?
+        b.add_with_plan(post, "/devices/{id}/shell", 23u32, work)?
+        b.add_with_plan(post, "/devices/{id}/packages", 24u32, work)?
+        b.add_with_plan(post, "/devices/{id}/app-action", 25u32, work)?
+        b.add_with_plan(post, "/devices/{id}/power", 26u32, work)?
+        b.add(get, "/live/{port}", 27u32)?
+        b.add_with_plan(post, "/instances", 28u32, work)?
+        b.add_with_plan(get, "/vpn", 29u32, work)?
+        b.add_with_plan(post, "/vpn/{name}", 30u32, work)?
+        b.add_with_plan(get, "/apps", 31u32, work)?
+        b.add_with_plan(post, "/agent", 38u32, work)?
+        b.add_with_plan(get, "/load/mac", 35u32, work)?
+        b.add_with_plan(get, "/load/docker", 36u32, work)?
+        b.add_with_plan(post, "/devices/{id}/default-app", 32u32, work)?
+        b.add_with_plan(post, "/devices/{id}/web", 37u32, work)?
+        b.add_with_plan(post, "/instances/{name}/delete", 33u32, work)?
+        b.add_with_plan(post, "/instances/{name}/off", 34u32, work)?
+    }
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (browser, early) = http.DetachedConn.into_fd(move detached)
+        let sent = watchers.try_send(Watcher { browser: move browser, early: move early, port: flight.raw() })
+        match move sent {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let Watcher { browser, .. } = move item
+                std.sys.Net.close_quiet(move browser)
+            },
+        }
+        .None
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == 27u32 { return upgrade(req) }
+        .Reply(http.Response.status(meta.match_status))
+    }
+}
+
+/// `www` next to the program, so it can be started from any folder.
+fn www_dir() -> str needs { std.sys.Process, std.sys.Fs } {
+    try {
+        std.path.join(std.path.parent(std.sys.Process.self_path()?)?, "www")
+    } catch {
+        _ => "www",
+    }
+}
+
+/// False when the server could not run, for example because the port is taken.
+fn serve() -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    let changes = std.sync.Mutex.new(Vec.new<Change>())
+    defer { let _ = std.sync.Mutex.into_inner(move changes) }
+    serve_with(changes)?
+}
+
+fn serve_with(changes: std.sync.Mutex<Vec<Change>>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    let root = www_dir()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = http.Config { max_body: MAX_BODY, idle_ms: 600_000, read_progress_ms: 30_000 }
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: 256 },
+        workers: 12,
+        max_response_bytes: MAX_BODY + 65_536,
+    })?
+    defer pool.release()
+    let watchers = std.sync.Channel.new<Watcher>(0)
+    defer { std.sync.Channel.close_drain(move watchers) { move w => let Watcher { browser, .. } = move w; std.sys.Net.close_quiet(move browser) } }
+    provide { http.SseHub.None, MonitorWorker(root, home, std.sys.temp_dir(), changes) } {
+        scope {
+            let workers = fork { pool.run() }
+            let relays = fork { watch_all(watchers) }
+            let relays2 = fork { watch_all(watchers) }
+            let relays3 = fork { watch_all(watchers) }
+            let relays4 = fork { watch_all(watchers) }
+            defer std.sync.Channel.close(watchers)
+            defer pool.close()
+            let served = try {
+                let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: PORT, config })?
+                defer handle.release()
+                provide { http.WorkerLane.FromPool(pool), MonitorExchange(watchers), http.Ticker.None, http.PipeLane.None } {
+                    server.run()?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+            pool.close()
+            std.sync.Channel.close(watchers)
+            std.tasks.Task.join_ok<()>(move workers)
+            std.tasks.Task.join_ok<()>(move relays)
+            std.tasks.Task.join_ok<()>(move relays2)
+            std.tasks.Task.join_ok<()>(move relays3)
+            std.tasks.Task.join_ok<()>(move relays4)
+            served
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ADB Monitor http://127.0.0.1:$PORT")
+    let served = try {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            serve()?
+        }
+    } catch {
+        _ => false,
+    }
+    if served { return 0u8 }
+    std.sys.Stdio.eprintln("adb_monitor: cannot listen on port $PORT. Is another monitor running?")
+    1u8
+}
+
+test "parse devices" {
+    let output = "List of devices attached\n127.0.0.1:5555\tdevice product:aosp_x86 model:Tinydroid transport_id:1\n\n"
+    let result = parse_devices(output)
+    assert result.len() == 1
+    assert result[0].serial == "127.0.0.1:5555"
+    assert result[0].state == "device"
+    assert result[0].model == "Tinydroid"
+    assert result[0].transport is .Some(1)
+}
+
+test "parse devices empty" {
+    let output = "List of devices attached\n\n"
+    let result = parse_devices(output)
+    assert result.len() == 0
+}
+
+test "shell text is quoted" {
+    assert quote("a'b $$x") == "'a'\\''b $$x'"
+}
+
+test "identifiers reject shell syntax and options" {
+    assert valid_id("39")
+    assert !valid_id("39;ls")
+    assert !valid_id("")
+    assert valid_package("com.a_b.C1")
+    assert !valid_package("com.a;reboot")
+    assert valid_address("192.168.1.2:5555")
+    assert !valid_address("-H")
+}
+
+test "container and serial agree" {
+    assert container_for("127.0.0.1:15569") == "tinydroid-14"
+    assert container_for("127.0.0.1:15555") == "tinydroid-1"
+    assert container_for("R58M123") == ""
+    assert viewer_port("127.0.0.1:15569") == 23014
+    assert viewer_port("R58M123") == 0
+    assert serial_for("tinydroid-14") == "127.0.0.1:15569"
+    assert serial_for("postgres") == ""
+}
+
+test "only this server's own pages are trusted" {
+    assert trusted("127.0.0.1:8765", "http://127.0.0.1:8765")
+    assert trusted("localhost:8765", "")
+    assert !trusted("evil.test:8765", "http://evil.test:8765")
+    assert !trusted("127.0.0.1:8765", "http://evil.test")
+}
